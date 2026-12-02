@@ -11,6 +11,95 @@
 const DEFAULT_PAYPAL_ID = "BAAIPmk5qriDSaBAwhfhcDyAYSqaTniwslBBk_M5D7NUahWV-obdya0hI3FaHmquf4Gabh-TIYBZ79iAik";
 const DEFAULT_WATERMARK_TEXT = "LUMINA AI PREVIEW - NOT FOR COMMERCIAL USE";
 
+// Firebase 설정 (lumina-ai-pics)
+const firebaseConfig = {
+  apiKey: "AIzaSyDhluIuoIOqsLsBqZ6ayGxigtfP1IIUxKM",
+  authDomain: "lumina-ai-pics.firebaseapp.com",
+  projectId: "lumina-ai-pics",
+  storageBucket: "lumina-ai-pics.firebasestorage.app",
+  messagingSenderId: "294667810350",
+  appId: "1:294667810350:web:f9f0a60469dd3344a851bf"
+};
+
+let fbAuth = null;
+let fbDb = null;
+let currentFirebaseUser = null;
+
+if (window.firebase && !firebase.apps.length) {
+  firebase.initializeApp(firebaseConfig);
+  fbAuth = firebase.auth();
+  fbDb = firebase.firestore();
+
+  fbAuth.onAuthStateChanged(async (user) => {
+    currentFirebaseUser = user;
+    const loginBtn = document.getElementById("btnGoogleLogin");
+    const profileBox = document.getElementById("userProfileBox");
+    const avatarImg = document.getElementById("userAvatarImg");
+    const creditBadge = document.getElementById("userCreditBadge");
+
+    if (user) {
+      if (loginBtn) loginBtn.classList.add("hidden");
+      if (profileBox) {
+        profileBox.classList.remove("hidden");
+        profileBox.classList.add("flex");
+      }
+      if (avatarImg) avatarImg.src = user.photoURL || "https://www.gravatar.com/avatar/?d=mp";
+
+      try {
+        const userRef = fbDb.collection("users").doc(user.uid);
+        const docSnap = await userRef.get();
+        if (!docSnap.exists) {
+          const initialCredits = userSubscription.shotsRemaining > 0 ? userSubscription.shotsRemaining : 1;
+          await userRef.set({
+            uid: user.uid,
+            email: user.email || "",
+            displayName: user.displayName || "Seller",
+            photoURL: user.photoURL || "",
+            credits: initialCredits,
+            plan: userSubscription.plan || "free",
+            createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+            updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+          });
+          userSubscription.shotsRemaining = initialCredits;
+        } else {
+          const data = docSnap.data();
+          if (typeof data.credits === "number") {
+            userSubscription.shotsRemaining = data.credits;
+            userSubscription.plan = data.plan || userSubscription.plan;
+            localStorage.setItem("lumina_sub", JSON.stringify(userSubscription));
+          }
+        }
+        if (creditBadge) creditBadge.textContent = `${userSubscription.shotsRemaining} Credits`;
+        updatePlanBadgeDisplay();
+      } catch (err) {
+        console.warn("Firestore user sync warning:", err);
+      }
+    } else {
+      if (loginBtn) loginBtn.classList.remove("hidden");
+      if (profileBox) {
+        profileBox.classList.add("hidden");
+        profileBox.classList.remove("flex");
+      }
+    }
+  });
+}
+
+async function loginWithGoogle() {
+  if (!fbAuth) return alert("Firebase SDK is still loading.");
+  try {
+    const provider = new firebase.auth.GoogleAuthProvider();
+    await fbAuth.signInWithPopup(provider);
+  } catch (err) {
+    console.error("Google Login Error:", err);
+    alert((currentLang === "ko" ? "Google 로그인 실패: " : "Google Login Failed: ") + err.message);
+  }
+}
+
+async function logoutGoogle() {
+  if (!fbAuth) return;
+  await fbAuth.signOut();
+}
+
 // 상태 변수
 let currentLang = localStorage.getItem("lumina_lang") || "en";
 let activePersona = "female_editorial";
@@ -1074,7 +1163,7 @@ function renderPayPalSmartButtons(planId, price, title, quota) {
       },
       onApprove: (data, actions) => {
         return actions.order.capture().then((details) => {
-          activateSubscription(planId, quota);
+          activateSubscription(planId, quota, { orderId: details.id, price, title });
           closeCheckoutModal();
           alert(`🎉 Payment approved by ${details.payer.name.given_name}! ${title} activated with ${quota} shots.`);
         });
@@ -1106,14 +1195,40 @@ function simulateSuccessfulPayment() {
   alert(`🎉 [Staging Simulation] Successfully activated ${selectedPlanForCheckout.title}! ${selectedPlanForCheckout.quota} shots credited.`);
 }
 
-function activateSubscription(planId, quota) {
+async function activateSubscription(planId, quota, orderInfo = null) {
   userSubscription = {
     plan: planId,
-    shotsRemaining: quota,
+    shotsRemaining: (userSubscription.shotsRemaining || 0) + quota,
     totalQuota: quota
   };
   localStorage.setItem("lumina_sub", JSON.stringify(userSubscription));
   updatePlanBadgeDisplay();
+
+  const creditBadge = document.getElementById("userCreditBadge");
+  if (creditBadge) creditBadge.textContent = `${userSubscription.shotsRemaining} Credits`;
+
+  if (fbDb && currentFirebaseUser) {
+    try {
+      const uid = currentFirebaseUser.uid;
+      await fbDb.collection("users").doc(uid).set({
+        plan: planId,
+        credits: firebase.firestore.FieldValue.increment(quota),
+        updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+      }, { merge: true });
+
+      await fbDb.collection("orders").add({
+        uid,
+        email: currentFirebaseUser.email || "",
+        planId,
+        quota,
+        price: orderInfo ? orderInfo.price : (selectedPlanForCheckout ? selectedPlanForCheckout.price : 0),
+        orderId: orderInfo ? orderInfo.orderId : `sim_${Date.now()}`,
+        createdAt: firebase.firestore.FieldValue.serverTimestamp()
+      });
+    } catch (err) {
+      console.warn("Firestore order/credit sync failed:", err);
+    }
+  }
 
   // 워터마크 제거 모드 업데이트
   if (currentResultUrl && currentResultIsWatermarked) {
